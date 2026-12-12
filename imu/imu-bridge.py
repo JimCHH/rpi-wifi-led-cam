@@ -40,6 +40,7 @@ import glob
 import math
 import os
 import queue
+import re
 import select
 import socket
 import sys
@@ -116,6 +117,7 @@ class Clients:
     def __init__(self, name, header=None):
         self.name = name
         self._header = header          # sent once to each client on connect
+        self._status = None            # the latest status line, sent after the header
         self._lock = threading.Lock()
         self._queues = {}
 
@@ -124,6 +126,8 @@ class Clients:
         if self._header:
             q.put_nowait(self._header)
         with self._lock:
+            if self._status:
+                q.put_nowait(self._status)
             self._queues[conn] = q
             n = len(self._queues)
         threading.Thread(target=self._writer, args=(conn, addr, q), daemon=True).start()
@@ -168,6 +172,20 @@ class Clients:
     def count(self):
         with self._lock:
             return len(self._queues)
+
+    def set_status(self, text):
+        """Send "# status <text>" now and to every client that connects later."""
+        line = b"# status " + text.encode("ascii", "replace") + b"\r\n"
+        with self._lock:
+            if line == self._status:
+                return
+            self._status = line
+            targets = list(self._queues.values())
+        for q in targets:
+            try:
+                q.put_nowait(line)
+            except queue.Full:
+                pass
 
 
 class Outputs:
@@ -266,58 +284,105 @@ def candidates():
     return found
 
 
+def shown(line, n=40):
+    """A received line, cut short and limited to printable ASCII, for a message."""
+    text = "".join(chr(b) if 32 <= b < 127 else "?" for b in line[:n])
+    return text + ("..." if len(line) > n else "")
+
+
 def probe(path):
-    """True when `path` sends IMU lines within PROBE_SECONDS."""
+    """None when `path` sends IMU lines within PROBE_SECONDS, else why not."""
     try:
         fd = open_serial(path)
-    except OSError as e:
-        log(f"{path}: cannot open ({e})")
-        return False
+    except (OSError, ValueError) as e:
+        return f"cannot open ({getattr(e, 'strerror', None) or e})"
+    other = None
     try:
         deadline = time.monotonic() + PROBE_SECONDS
         for line, _, _ in read_lines(fd, timeout=PROBE_SECONDS):
             if valid_line(line):
-                return True
+                return None
+            if other is None and line:
+                other = line
             if time.monotonic() > deadline:
-                return False
-        return False
-    except OSError:
-        return False
+                break
+    except OSError as e:
+        return f"read error ({e})"
     finally:
         os.close(fd)
+    if other is not None:
+        return f"sends lines that are not IMU lines at {BAUD} baud: {shown(other)}"
+    return f"sent nothing in {PROBE_SECONDS:g} s"
 
 
 def find_device():
+    """(path, "") for the IMU, or (None, why none was found)."""
     if DEV != "auto":
-        return DEV if os.path.exists(DEV) else None
-    for path in candidates():
-        if probe(path):
-            return path
-    return None
+        if not os.path.exists(DEV):
+            return None, f"{DEV} does not exist"
+        why = probe(DEV)
+        return (DEV, "") if why is None else (None, f"{DEV}: {why}")
+    found = candidates()
+    if not found:
+        return None, "no USB serial device (ttyACM, ttyUSB)"
+    whys = []
+    for path in found:
+        why = probe(path)
+        if why is None:
+            return path, ""
+        whys.append(f"{path}: {why}")
+    return None, "; ".join(whys)
+
+
+def reason_key(why):
+    """`why` without the sample of a device's line, which can differ on every scan."""
+    return re.sub(r"(not IMU lines at \d+ baud): [^;]*", r"\1", why)
+
+
+def report(out, text):
+    """The relay's state, on the synchronized output (port 4002) only.
+
+    Sent right after the header to each new connection, and again whenever the
+    state changes; nothing is added while samples flow. A connection that gets
+    the header but no samples can read here why:
+        # status streaming /dev/ttyACM0
+        # status waiting /dev/ttyACM0: sent nothing in 1.5 s
+        # status waiting no USB serial device (ttyACM, ttyUSB)
+        # status simulated 145 Hz
+    Receivers skip lines that start with "#" and are not a header they know.
+    """
+    if out.sync:
+        out.sync.set_status(text)
 
 
 def run_serial(out):
-    waiting_logged = False
+    last_key = None
     seq = 0              # continues across reconnects, so receivers see one count
+    report(out, "waiting starting up")
     while True:
-        path = find_device()
+        path, why = find_device()
         if not path:
-            if not waiting_logged:
-                log("waiting for the IMU" + ("" if DEV == "auto" else f" on {DEV}") + " ...")
-                waiting_logged = True
+            key = reason_key(why)
+            if key != last_key:          # once per reason, not every scan
+                log(f"waiting for the IMU: {why}")
+                report(out, f"waiting {why}")
+                last_key = key
             time.sleep(RESCAN_SECONDS)
             continue
-        waiting_logged = False
+        last_key = None
         try:
             fd = open_serial(path)
-        except OSError as e:
+        except (OSError, ValueError) as e:
             log(f"{path}: cannot open ({e})")
+            report(out, f"waiting {path}: cannot open ({getattr(e, 'strerror', None) or e})")
             time.sleep(RESCAN_SECONDS)
             continue
         log(f"reading IMU on {path} at {BAUD} baud")
+        report(out, f"streaming {path}")
         seq = relay(fd, out, seq)
         os.close(fd)
         log(f"IMU on {path} stopped; scanning again")
+        report(out, f"waiting {path} stopped sending IMU lines")
 
 
 class Stats:
@@ -375,6 +440,7 @@ def relay(fd, out, seq=0):
 
 def run_sim(out):
     log(f"SIMULATED IMU at {SIM_HZ:g} Hz (IMU_DEV=sim); not for patient use")
+    report(out, f"simulated {SIM_HZ:g} Hz")
     period = 1.0 / SIM_HZ
     nxt = time.monotonic()
     n = 0

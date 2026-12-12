@@ -112,7 +112,10 @@ print(f'4001-style raw ok: {len(raw)} lines, all exactly the IMU line + CR LF')
 sl=res[14012].split(b'\r\n')
 assert sl[0]==ib.SYNC_HEADER.rstrip(b'\r\n'), sl[0]
 print('header:', sl[0].decode())
-rows=[l.split(b',') for l in sl[1:] if l]
+status=[l for l in sl[1:] if l.startswith(b'#')]
+assert status==[b'# status streaming '+path.encode()], status   # once, right after the header
+assert sl[1]==status[0], sl[1]
+rows=[l.split(b',') for l in sl[1:] if l and not l.startswith(b'#')]
 assert all(len(r)==21 for r in rows)
 seq=[int(r[0]) for r in rows]; mono=[int(r[1]) for r in rows]; wall=[int(r[2]) for r in rows]
 assert all(b>a for a,b in zip(seq,seq[1:]))
@@ -137,3 +140,71 @@ except OSError: pass
 r=grab(14013,1); assert r.count(b'\n')>100
 p.terminate(); err=p.communicate()[1]; assert 'sync' not in err.split('serving')[1].split('\n')[0] if 'serving' in err else True
 print('IMU_SYNC_PORT=0: only the raw output runs')
+
+# ---- status lines: why a connection gets the header but no samples ----
+def status_lines(buf):
+    return [l.decode() for l in buf.split(b'\r\n') if l.startswith(b'# status ')]
+
+# a serial device that sends nothing, then starts sending IMU lines
+m,s=pty.openpty(); tty.setraw(s); path=os.ttyname(s); run=[False]; done=[False]
+def feed_later(fd=m):
+    while not done[0]:
+        if run[0]: os.write(fd, good+b'\r\n')
+        time.sleep(1/145)
+threading.Thread(target=feed_later,daemon=True).start()
+p=subprocess.Popen([sys.executable,'-I',B],env=dict(os.environ,IMU_DEV=path,IMU_PORT='14031',IMU_SYNC_PORT='14032'),stderr=subprocess.PIPE,text=True)
+time.sleep(2.5)
+st=status_lines(grab(14032,0.5))
+assert st==[f'# status waiting {path}: sent nothing in 1.5 s'], st
+r=grab(14031,0.5); assert r==b'', r                     # the raw output gets no status lines
+run[0]=True; time.sleep(4.5)
+buf=grab(14032,1)
+assert buf.split(b'\r\n')[1]==b'# status streaming '+path.encode(), buf[:200]
+assert len([l for l in buf.split(b'\r\n')[2:] if l and not l.startswith(b'#')])>100
+done[0]=True; p.terminate(); err=p.communicate()[1]
+assert err.count('waiting for the IMU')==1, err      # logged once per reason, not every scan
+print('status: silent device -> waiting with the reason, then streaming once it sends')
+
+# a device that sends lines in another format
+m,s=pty.openpty(); tty.setraw(s); path=os.ttyname(s); run3=[True]
+def feed_other(fd=m):
+    while run3[0]:
+        os.write(fd,b'ax=0.01 ay=0.02 az=1.00\r\n'); time.sleep(0.01)
+threading.Thread(target=feed_other,daemon=True).start()
+p=subprocess.Popen([sys.executable,'-I',B],env=dict(os.environ,IMU_DEV=path,IMU_PORT='14033',IMU_SYNC_PORT='14034'),stderr=subprocess.PIPE,text=True)
+time.sleep(2.5)
+st=status_lines(grab(14034,0.5)); run3[0]=False
+assert st==[f'# status waiting {path}: sends lines that are not IMU lines at 115200 baud: ax=0.01 ay=0.02 az=1.00'], st
+p.terminate(); p.communicate()
+print('status: wrong line format -> waiting, with a sample of what it sends')
+
+# a configured device that is not there
+p=subprocess.Popen([sys.executable,'-I',B],env=dict(os.environ,IMU_DEV='/dev/ttyNONE9',IMU_PORT='14035',IMU_SYNC_PORT='14036'),stderr=subprocess.PIPE,text=True)
+time.sleep(0.8)
+st=status_lines(grab(14036,0.5))
+assert st==['# status waiting /dev/ttyNONE9 does not exist'], st
+p.terminate(); p.communicate()
+print('status: missing device -> waiting, names the path')
+
+# sim
+p=subprocess.Popen([sys.executable,'-I',B],env=dict(os.environ,IMU_DEV='sim',IMU_PORT='14037',IMU_SYNC_PORT='14038'),stderr=subprocess.PIPE,text=True)
+time.sleep(0.5)
+buf=grab(14038,0.5); assert buf.split(b'\r\n')[1]==b'# status simulated 145 Hz', buf[:200]
+p.terminate(); p.communicate()
+print('status: simulated source says so')
+
+# a device whose lines change on every scan: one status line and one log line, not one per scan
+m,s=pty.openpty(); tty.setraw(s); path=os.ttyname(s); run4=[True]
+def feed_varying(fd=m):
+    n=0
+    while run4[0]:
+        os.write(fd,b'T=%d.%03d\r\n' % (n//1000, n%1000)); n+=1; time.sleep(0.01)
+threading.Thread(target=feed_varying,daemon=True).start()
+p=subprocess.Popen([sys.executable,'-I',B],env=dict(os.environ,IMU_DEV=path,IMU_PORT='14039',IMU_SYNC_PORT='14040'),stderr=subprocess.PIPE,text=True)
+time.sleep(2.5)                                       # past the first scan
+buf=grab(14040,10); run4[0]=False
+st=status_lines(buf)
+assert len(st)==1 and 'not IMU lines' in st[0], st
+p.terminate(); err=p.communicate()[1]
+assert err.count('waiting for the IMU')==1, err
+print('status: a device with changing lines is reported once, not on every scan')

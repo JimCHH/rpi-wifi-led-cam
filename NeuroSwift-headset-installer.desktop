@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Install NeuroSwift headset
+Comment=Downloads the headset software and installs it on this Raspberry Pi
+Icon=system-software-install
+Exec=x-terminal-emulator -e bash -c "if curl -fsSL https://raw.githubusercontent.com/JimCHH/rpi-wifi-led-cam/main/install.sh -o /tmp/nsn-headset-install.sh; then bash /tmp/nsn-headset-install.sh --pause; else echo 'Download failed. Connect the Pi to the Internet and open this file again.'; read -r -p 'Press Enter to close this window. ' _; fi"
+Terminal=false
+Categories=System;

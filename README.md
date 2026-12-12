@@ -13,6 +13,66 @@ Each light is independent, with its own card. A connected camera is streamed via
 
 ---
 
+## Quick install
+
+After flashing the SD card (§2) and booting the Pi, install everything for the
+NeuroSwift headset (LED control, camera stream, USB IMU relay, network
+announcement) in one of two ways. Both need the Pi to be online and run the
+same installer, `install.sh`.
+
+**A. One line in a terminal or over SSH** (any Raspberry Pi OS, including Lite).
+Run it as the normal user, not with `sudo`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/JimCHH/rpi-wifi-led-cam/main/install.sh | bash
+```
+
+**B. From the Pi's own desktop, without typing commands** (Raspberry Pi OS
+*with desktop*, with a screen, keyboard and mouse on the Pi):
+
+1. On the Pi, open the web browser and go to
+   `github.com/JimCHH/rpi-wifi-led-cam/blob/main/NeuroSwift-headset-installer.desktop`.
+2. Click the **Download raw file** button (the arrow at the top right of the
+   file). If the browser asks whether to keep the file, choose **Keep**.
+3. Open the **Downloads** folder in the File Manager and double-click
+   `NeuroSwift-headset-installer.desktop`. Choose **Execute**.
+4. A terminal window opens and runs the installer.
+
+Path B has not yet been tried on a Pi desktop. It relies on the File Manager
+running a downloaded `.desktop` file after the **Execute** question, and on
+`x-terminal-emulator` (LXTerminal on Raspberry Pi OS with desktop). If either
+does not work, open **Terminal** from the menu and use path A.
+
+The installer:
+
+- installs git and puts this repository in `~/rpi-wifi-led-cam` (or updates it there);
+- asks which parts to install (LED control, camera, IMU are ticked; the hotspot
+  fallback and the WiFi setup page are not, and each asks for a password);
+- runs the setup scripts for those parts, then shows each step's result and
+  runs `./check.sh`;
+- puts three shortcuts on the desktop when there is one: the headset page,
+  **Check NeuroSwift headset**, and **Update NeuroSwift headset**;
+- offers to restart the Pi, which finishes the setup.
+
+Run the installer again at any time to update to the latest version; it
+reinstalls the parts you choose and is safe to repeat. Each run is logged to
+`~/nsn-install.log` (readable only by you, since it can contain the hotspot
+password). A Pi set up earlier from another folder, such as `~/rpi-wifi-led`,
+keeps working; to update that copy instead of making a new one in
+`~/rpi-wifi-led-cam`, add `NSN_DIR=~/rpi-wifi-led` before `bash`. Without questions, for example over SSH from a script:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/JimCHH/rpi-wifi-led-cam/main/install.sh | bash -s -- --yes led camera imu
+curl -fsSL …/install.sh | HOTSPOT_PASS='at least 8 chars' bash -s -- --yes led camera imu hotspot
+```
+
+`./check.sh` on the Pi tells whether everything installed works: the services,
+the LED page, the camera, the IMU (with the reason when no samples arrive, see
+§11), and the network announcement. The sections below explain each part and
+how to run its script by hand.
+
+---
+
 ## 1. Hardware — where to attach the LED(s)
 
 Per LED you need: 1 LED, 1 resistor (**220 Ω – 330 Ω**), 2 jumper wires (and
@@ -108,12 +168,13 @@ Then `ssh pi@<that-ip>`.
 
 ## 3. Software — set up the Pi
 
-Once you're SSH'd in, install everything with the helper script:
+Once you're SSH'd in, the [quick install](#quick-install) above sets up
+everything. To set up only the LED server by hand:
 
 ```bash
 sudo apt update && sudo apt install -y git
-git clone https://github.com/jimchh/rpi-wifi-led.git
-cd rpi-wifi-led
+git clone https://github.com/JimCHH/rpi-wifi-led-cam.git
+cd rpi-wifi-led-cam
 ./setup.sh          # installs Flask + GPIO libs from apt (prebuilt)
 python3 app.py
 ```
@@ -124,8 +185,8 @@ python3 app.py
 ```bash
 sudo apt update
 sudo apt install -y git python3-flask python3-gpiozero python3-lgpio
-git clone https://github.com/jimchh/rpi-wifi-led.git
-cd rpi-wifi-led
+git clone https://github.com/JimCHH/rpi-wifi-led-cam.git
+cd rpi-wifi-led-cam
 python3 app.py
 ```
 
@@ -601,7 +662,7 @@ through a small USB hub. USB gadget mode (`setup-usb-gadget.sh`) must be off.
 Then run:
 
 ```bash
-cd ~/rpi-wifi-led
+cd ~/rpi-wifi-led-cam
 ./setup-imu.sh
 ```
 
@@ -633,9 +694,22 @@ In the app, choose the new COM port, or let it detect the IMU automatically.
 **Check the stream** before opening the app:
 
 ```bash
+python3 imu/imu-status.py            # on the Pi: samples per second, or why none arrive
+python3 imu/imu-status.py <pi address>   # the same from a Mac/PC with Python 3
 nc <pi address> 4001 | head          # from a Mac/Linux PC: 18 numbers per line
 journalctl -u imu-bridge -f          # on the Pi: device found, clients, lines/s
 ```
+
+When the app or `imu-status.py` connects but receives no samples, the relay's
+status line says why:
+
+| Status | What to do |
+|---|---|
+| `waiting no USB serial device (ttyACM, ttyUSB)` | The Pi sees no serial device. Plug the IMU in; with the camera also connected, use a USB hub. Check with `lsusb`. |
+| `waiting /dev/ttyACM0: sent nothing in 1.5 s` | A device is there but sends nothing. Unplug and replug the IMU; check that it is the NeuroSwift IMU. |
+| `waiting /dev/ttyACM0: sends lines that are not IMU lines at 115200 baud: …` | The device sends another format, or at another speed (`IMU_BAUD`). The status shows the start of one line it sent. |
+| `waiting /dev/ttyACM0: cannot open (Permission denied)` | Run `./setup-imu.sh` again, then restart the Pi. |
+| `streaming /dev/ttyACM0` | The IMU is being relayed. |
 
 The log prints the line rate once a minute; it matches the rate the IMU sends.
 To test without the IMU, run the relay with synthetic data (it says so in the
@@ -671,6 +745,13 @@ format; each line after it is one sample:
 | 18 tokens | The IMU line, unchanged (same scale as port 4001). |
 
 Check it with `nc <pi address> 4002 | head`.
+
+Right after the header, and again whenever its state changes, the relay sends
+one status line (`# status streaming /dev/ttyACM0`, `# status waiting <reason>`,
+`# status simulated 145 Hz`; see the table under *Check the stream* above).
+Receivers skip lines that start with `#`. The NS01-2 app counts each one as a
+dropped line in its log (`malformed lines dropped`), at most one per
+connection while the IMU streams. Port 4001 never carries status lines.
 
 Both time stamps are taken when the Pi reads the bytes from the USB serial
 device. If the USB serial driver hands over several lines in one read, those
